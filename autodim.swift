@@ -1,0 +1,671 @@
+// Autodim — a menu bar app that turns off selected displays when nothing happens on them
+// and wakes them when the cursor enters, when you type in a window that sits on them,
+// or (optionally) when a new unread message arrives in Apple Mail.
+//
+// A display with a controllable backlight (the built-in one) is dimmed by setting brightness
+// to 0; other displays (e.g. an external OLED) are covered with a black window — on an OLED
+// black pixels are simply off. Nothing is dimmed unless at least two displays are active.
+
+import AppKit
+import IOKit.pwr_mgt
+
+// MARK: - Localization (English, Polish)
+
+let isPolish = Locale.preferredLanguages.first?.hasPrefix("pl") ?? false
+func L(_ en: String, _ pl: String) -> String { isPolish ? pl : en }
+
+// MARK: - Log
+
+let logURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+    .appendingPathComponent("Logs/autodim.log")
+
+func log(_ message: String) {
+    let stamp = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withFullDate, .withFullTime])
+    let line = Data("\(stamp) \(message)\n".utf8)
+    if let handle = try? FileHandle(forWritingTo: logURL) {
+        handle.seekToEndOfFile()
+        handle.write(line)
+        try? handle.close()
+    } else {
+        try? line.write(to: logURL)
+    }
+}
+
+// MARK: - Settings (UserDefaults)
+
+enum Settings {
+    static let defaults = UserDefaults.standard
+    static let timeoutChoices: [TimeInterval] = [60, 120, 180, 300, 600, 900, 1800]
+
+    static var timeout: TimeInterval {
+        get { let value = defaults.double(forKey: "timeout"); return value > 0 ? value : 180 }
+        set { defaults.set(newValue, forKey: "timeout") }
+    }
+    static var wakeOnMail: Bool {
+        get { defaults.object(forKey: "wakeOnMail") as? Bool ?? false }
+        set { defaults.set(newValue, forKey: "wakeOnMail") }
+    }
+    /// UUIDs of the displays to dim; nil = nothing chosen yet (defaults to the built-in display only).
+    static var managedDisplays: Set<String>? {
+        get { defaults.stringArray(forKey: "managedDisplays").map(Set.init) }
+        set { defaults.set(newValue.map(Array.init), forKey: "managedDisplays") }
+    }
+    static func wakeBrightness(for uuid: String) -> Float {
+        if let value = defaults.object(forKey: "brightness.\(uuid)") as? Float { return value }
+        return 0.6
+    }
+    static func setWakeBrightness(_ value: Float, for uuid: String) {
+        defaults.set(value, forKey: "brightness.\(uuid)")
+    }
+}
+
+func formatDuration(_ seconds: TimeInterval) -> String {
+    seconds < 60 ? "\(Int(seconds)) s" : "\(Int(seconds / 60)) min"
+}
+
+// MARK: - Backlight (private DisplayServices API — the same one the brightness keys use)
+
+enum Backlight {
+    typealias GetFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
+    typealias SetFn = @convention(c) (CGDirectDisplayID, Float) -> Int32
+    typealias CanChangeFn = @convention(c) (CGDirectDisplayID) -> Bool
+
+    private static let handle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY)
+    private static let getFn = dlsym(handle, "DisplayServicesGetBrightness").map { unsafeBitCast($0, to: GetFn.self) }
+    private static let setFn = dlsym(handle, "DisplayServicesSetBrightness").map { unsafeBitCast($0, to: SetFn.self) }
+    private static let canChangeFn = dlsym(handle, "DisplayServicesCanChangeBrightness").map { unsafeBitCast($0, to: CanChangeFn.self) }
+
+    static func isSupported(_ display: CGDirectDisplayID) -> Bool {
+        guard setFn != nil, get(display) != nil else { return false }
+        return CGDisplayIsBuiltin(display) != 0 || canChangeFn?(display) == true
+    }
+
+    static func get(_ display: CGDirectDisplayID) -> Float? {
+        var value: Float = 0
+        guard let getFn, getFn(display, &value) == 0 else { return nil }
+        return value
+    }
+
+    static func fade(_ display: CGDirectDisplayID, to target: Float, duration: TimeInterval = 0.4) {
+        guard let setFn else { return }
+        let start = get(display) ?? target
+        let steps = 16
+        for step in 1...steps {
+            _ = setFn(display, start + (target - start) * Float(step) / Float(steps))
+            Thread.sleep(forTimeInterval: duration / Double(steps))
+        }
+    }
+}
+
+// MARK: - Display
+
+final class Display {
+    let id: CGDirectDisplayID
+    let uuid: String
+    let name: String
+    let isBuiltin: Bool
+    let usesBacklight: Bool          // false → black overlay window
+    var lastActivity = Date()
+    var dimmedByUs = false
+    var overlay: NSWindow?
+
+    init(id: CGDirectDisplayID, uuid: String, name: String) {
+        self.id = id
+        self.uuid = uuid
+        self.name = name
+        isBuiltin = CGDisplayIsBuiltin(id) != 0
+        usesBacklight = Backlight.isSupported(id)
+    }
+
+    var bounds: CGRect { CGDisplayBounds(id) }     // global coordinates, (0,0) at the top-left
+    var screen: NSScreen? { NSScreen.screens.first { $0.displayID == id } }
+    var methodDescription: String {
+        usesBacklight ? L("turns backlight off", "wyłącza podświetlenie") : L("black overlay", "czarna plansza")
+    }
+
+    var isDark: Bool {
+        usesBacklight ? (Backlight.get(id) ?? 1) < 0.01 : overlay != nil
+    }
+
+    func dim() {
+        if usesBacklight {
+            Backlight.fade(id, to: 0)
+        } else if overlay == nil, let screen {
+            let window = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.backgroundColor = .black
+            window.level = .screenSaver
+            window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+            window.alphaValue = 0
+            window.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.4
+                window.animator().alphaValue = 1
+            }
+            overlay = window
+        }
+        dimmedByUs = true
+    }
+
+    func wake() {
+        if usesBacklight {
+            Backlight.fade(id, to: Settings.wakeBrightness(for: uuid))
+        } else {
+            overlay?.close()
+            overlay = nil
+        }
+        dimmedByUs = false
+        lastActivity = Date()
+    }
+}
+
+extension NSScreen {
+    var displayID: CGDirectDisplayID? {
+        (deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+    }
+}
+
+// MARK: - User activity
+
+let mouseEvents: [CGEventType] = [.mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown,
+                                  .leftMouseDragged, .rightMouseDragged, .scrollWheel]
+
+/// When the most recent event of any of the given types happened.
+func lastEventDate(_ types: [CGEventType]) -> Date {
+    let age = types.map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min() ?? .infinity
+    return Date(timeIntervalSinceNow: -age)
+}
+
+/// On-screen windows of an app, front to back.
+func windowFrames(of pid: pid_t) -> [CGRect] {
+    guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+    else { return [] }
+    return windows.compactMap { window in
+        guard window[kCGWindowOwnerPID as String] as? pid_t == pid,
+              window[kCGWindowLayer as String] as? Int == 0,
+              let boundsDict = window[kCGWindowBounds as String] as? NSDictionary,
+              let frame = CGRect(dictionaryRepresentation: boundsDict),
+              frame.width > 50, frame.height > 50
+        else { return nil }
+        return frame
+    }
+}
+
+extension CGRect {
+    var center: CGPoint { CGPoint(x: midX, y: midY) }
+}
+
+/// Whether some app (video playback, a call) is currently preventing display sleep.
+func displaySleepIsPrevented() -> Bool {
+    var status: Unmanaged<CFDictionary>?
+    guard IOPMCopyAssertionsStatus(&status) == kIOReturnSuccess,
+          let assertions = status?.takeRetainedValue() as? [String: Int] else { return false }
+    return (assertions["PreventUserIdleDisplaySleep"] ?? 0) > 0 || (assertions["NoDisplaySleepAssertion"] ?? 0) > 0
+}
+
+// MARK: - Menu bar icon
+
+/// A monitor with its screen half shaded along the diagonal; with a pause sign while paused.
+func makeStatusIcon(paused: Bool) -> NSImage {
+    let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+        NSColor.black.set()
+        let screen = NSRect(x: 1.25, y: 5.25, width: 15.5, height: 10.5)
+        let outline = NSBezierPath(roundedRect: screen, xRadius: 2.25, yRadius: 2.25)
+        outline.lineWidth = 1.5
+        outline.stroke()
+
+        let stand = NSBezierPath()
+        stand.move(to: NSPoint(x: 9, y: 5.25))
+        stand.line(to: NSPoint(x: 9, y: 2.5))
+        stand.move(to: NSPoint(x: 5.75, y: 2.25))
+        stand.line(to: NSPoint(x: 12.25, y: 2.25))
+        stand.lineWidth = 1.5
+        stand.lineCapStyle = .round
+        stand.stroke()
+
+        if paused {
+            NSBezierPath(roundedRect: NSRect(x: 6.25, y: 8, width: 1.75, height: 5), xRadius: 0.5, yRadius: 0.5).fill()
+            NSBezierPath(roundedRect: NSRect(x: 10, y: 8, width: 1.75, height: 5), xRadius: 0.5, yRadius: 0.5).fill()
+        } else {
+            NSGraphicsContext.saveGraphicsState()
+            outline.addClip()
+            let shade = NSBezierPath()
+            shade.move(to: NSPoint(x: screen.minX, y: screen.minY))
+            shade.line(to: NSPoint(x: screen.maxX, y: screen.maxY))
+            shade.line(to: NSPoint(x: screen.maxX, y: screen.minY))
+            shade.close()
+            shade.fill()
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        return true
+    }
+    image.isTemplate = true
+    return image
+}
+
+// MARK: - App
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    var displays: [Display] = []
+    var pausedUntil: Date?
+    var ignoreActivityBefore = Date.distantPast      // after "Dim now", don't wake from the click itself
+    var signalSources: [DispatchSourceSignal] = []
+
+    var managedDisplays: [Display] { displays.filter(isManaged) }
+    func isManaged(_ display: Display) -> Bool {
+        Settings.managedDisplays?.contains(display.uuid) ?? display.isBuiltin
+    }
+
+    // MARK: Launch and quit
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if let size = try? logURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 1_000_000 {
+            try? FileManager.default.removeItem(at: logURL)
+        }
+        refreshDisplays()
+        let displayList = displays
+            .map { "\($0.name) [\($0.methodDescription)\(isManaged($0) ? L(", dimmed", ", wygaszany") : "")]" }
+            .joined(separator: "; ")
+        log(L("Autodim started (dims after \(formatDuration(Settings.timeout)), mail=\(Settings.wakeOnMail), displays: \(displayList))",
+              "Autodim start (wygaszanie po \(formatDuration(Settings.timeout)), poczta=\(Settings.wakeOnMail), ekrany: \(displayList))"))
+
+        let menu = NSMenu()
+        menu.delegate = self
+        statusItem.menu = menu
+        updateIcon()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [self] in
+            // Helps when a menu bar manager or a crowded menu bar hides the icon.
+            let screenName = statusItem.button?.window?.screen?.localizedName ?? L("none", "brak")
+            log(L("Menu bar icon: visible=\(statusItem.isVisible), screen=\(screenName)",
+                  "Ikona w pasku menu: widoczna=\(statusItem.isVisible), ekran=\(screenName)"))
+        }
+
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshDisplays),
+                                               name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        let timer = Timer(timeInterval: 0.3, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
+        RunLoop.main.add(timer, forMode: .common)
+
+        // Give the displays their brightness back on logout / when the service is stopped.
+        for sig in [SIGTERM, SIGINT] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler { [weak self] in
+                self?.wakeAll(reason: L("quitting", "zamykanie"))
+                exit(0)
+            }
+            source.resume()
+            signalSources.append(source)
+        }
+
+        if Settings.wakeOnMail, let count = unreadMailCount() {
+            // Query once right away so the permission prompt shows up now, not at the first dim.
+            log(L("Mail: \(count) unread, wake on new mail is active",
+                  "Poczta: \(count) nieprzeczytanych, wybudzanie przy nowej poczcie aktywne"))
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        wakeAll(reason: L("quitting", "zamykanie"))
+    }
+
+    // MARK: Displays
+
+    func displayUUID(_ id: CGDirectDisplayID) -> String? {
+        guard let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() else { return nil }
+        return CFUUIDCreateString(nil, uuid) as String
+    }
+
+    @objc func refreshDisplays() {
+        var updated: [Display] = []
+        for screen in NSScreen.screens {
+            guard let id = screen.displayID, let uuid = displayUUID(id) else { continue }
+            if let existing = displays.first(where: { $0.uuid == uuid && $0.id == id }) {
+                existing.overlay?.setFrame(screen.frame, display: true)
+                updated.append(existing)
+            } else {
+                updated.append(Display(id: id, uuid: uuid, name: screen.localizedName))
+            }
+        }
+        for removed in displays where !updated.contains(where: { $0 === removed }) {
+            removed.overlay?.close()
+        }
+        displays = updated
+    }
+
+    func wakeAll(reason: String) {
+        for display in displays where display.dimmedByUs {
+            log("\(display.name): " + L("restoring (\(reason))", "przywracam (\(reason))"))
+            display.wake()
+        }
+    }
+
+    // MARK: Main loop
+
+    @objc func tick() {
+        if let until = pausedUntil {
+            guard Date() >= until else { return }
+            resume()
+        }
+        // Never leave the only display black.
+        guard displays.count >= 2 else {
+            wakeAll(reason: L("only one display left", "został jeden ekran"))
+            return
+        }
+
+        let now = Date()
+        let cursor = CGEvent(source: nil)?.location ?? .zero
+        let mouseDate = lastEventDate(mouseEvents)
+        let keyDate = lastEventDate([.keyDown])
+        let mouseFresh = now.timeIntervalSince(mouseDate) < 2 && mouseDate > ignoreActivityBefore
+        let keyFresh = now.timeIntervalSince(keyDate) < 2 && keyDate > ignoreActivityBefore
+        let frontWindow = keyFresh
+            ? NSWorkspace.shared.frontmostApplication.flatMap { windowFrames(of: $0.processIdentifier).first }
+            : nil
+
+        for display in managedDisplays {
+            let dark = display.isDark
+            if display.usesBacklight {
+                // Manual changes with the brightness keys take precedence.
+                if display.dimmedByUs && !dark {
+                    log("\(display.name): " + L("brightness raised manually → treating as a wake-up",
+                                                "jasność podniesiona ręcznie → traktuję jako wybudzenie"))
+                    display.dimmedByUs = false
+                    display.lastActivity = now
+                }
+                if !dark, let brightness = Backlight.get(display.id),
+                   abs(brightness - Settings.wakeBrightness(for: display.uuid)) > 0.01 {
+                    Settings.setWakeBrightness(brightness, for: display.uuid)
+                }
+            }
+
+            let cursorHere = display.bounds.contains(cursor)
+            let mouseActive = cursorHere && mouseFresh
+            let typingActive = frontWindow.map { display.bounds.contains($0.center) } ?? false
+
+            if mouseActive || typingActive {
+                display.lastActivity = now
+                if dark {
+                    let source = mouseActive ? L("cursor", "kursor") : L("keyboard", "klawiatura")
+                    log("\(display.name): " + L("activity (\(source)) → waking", "aktywność (\(source)) → wybudzam"))
+                    display.wake()
+                }
+            } else if !dark && now.timeIntervalSince(display.lastActivity) >= Settings.timeout {
+                // A video or a call on the display the cursor is parked on — leave it on.
+                if cursorHere && displaySleepIsPrevented() { continue }
+                log("\(display.name): " + L("no activity for \(formatDuration(Settings.timeout)) → dimming",
+                                            "brak aktywności od \(formatDuration(Settings.timeout)) → wygaszam"))
+                display.dim()
+            }
+        }
+
+        checkMail()
+    }
+
+    // MARK: New mail (Apple Mail; needs the "Automation → Mail" permission)
+
+    let mailBundleID = "com.apple.mail"
+    let mailPollInterval: TimeInterval = 10
+    lazy var unreadCountScript = NSAppleScript(source: """
+        with timeout of 3 seconds
+            tell application id "\(mailBundleID)" to get unread count of inbox
+        end timeout
+        """)!
+    var lastMailPoll = Date.distantPast
+    var lastUnreadCount: Int?
+    var lastMailError: Int?
+
+    /// Unread count of the inbox; nil when Mail isn't running or permission is missing.
+    func unreadMailCount() -> Int? {
+        guard !NSRunningApplication.runningApplications(withBundleIdentifier: mailBundleID).isEmpty else { return nil }
+        var error: NSDictionary?
+        let result = unreadCountScript.executeAndReturnError(&error)
+        if let error {
+            let code = error[NSAppleScript.errorNumber] as? Int ?? 0
+            if code != lastMailError {
+                let hint = code == -1743
+                    ? L(" — permission missing: System Settings → Privacy & Security → Automation → Autodim → Mail",
+                        " — brak zgody: Ustawienia systemowe → Prywatność i ochrona → Automatyzacja → Autodim → Poczta")
+                    : ""
+                log(L("Can't read Mail (error \(code))", "Nie mogę odczytać Poczty (błąd \(code))") + hint)
+                lastMailError = code
+            }
+            return nil
+        }
+        if lastMailError != nil {
+            log(L("Reading Mail works again", "Odczyt Poczty znów działa"))
+            lastMailError = nil
+        }
+        return Int(result.int32Value)
+    }
+
+    /// When the unread count grows, wakes the dimmed displays that hold a Mail window.
+    func checkMail() {
+        let darkDisplays = managedDisplays.filter(\.isDark)
+        // The baseline for the unread count is re-established at every dim.
+        guard Settings.wakeOnMail, !darkDisplays.isEmpty else { lastUnreadCount = nil; return }
+        guard Date().timeIntervalSince(lastMailPoll) >= mailPollInterval else { return }
+        lastMailPoll = Date()
+        guard let count = unreadMailCount() else { lastUnreadCount = nil; return }
+        defer { lastUnreadCount = count }
+        guard let previous = lastUnreadCount, count > previous else { return }
+
+        let mailWindows = NSRunningApplication.runningApplications(withBundleIdentifier: mailBundleID)
+            .flatMap { windowFrames(of: $0.processIdentifier) }
+        let targets = darkDisplays.filter { display in mailWindows.contains { display.bounds.contains($0.center) } }
+        if targets.isEmpty {
+            log(L("New mail (\(previous) → \(count)), but no Mail window is on a dimmed display — skipping",
+                  "Nowa poczta (\(previous) → \(count)), ale okno Poczty nie leży na wygaszonym ekranie — pomijam"))
+        }
+        for display in targets {
+            log("\(display.name): " + L("new mail (\(previous) → \(count)) → waking for \(formatDuration(Settings.timeout))",
+                                        "nowa poczta (\(previous) → \(count)) → wybudzam na \(formatDuration(Settings.timeout))"))
+            display.wake()
+        }
+    }
+
+    // MARK: Pause
+
+    func pause(until date: Date) {
+        pausedUntil = date
+        log(date == .distantFuture
+            ? L("Paused until resumed", "Wstrzymano do odwołania")
+            : L("Paused until \(timeString(date))", "Wstrzymano do \(timeString(date))"))
+        wakeAll(reason: L("pause", "pauza"))
+        updateIcon()
+    }
+
+    func resume() {
+        pausedUntil = nil
+        displays.forEach { $0.lastActivity = Date() }
+        log(L("Resumed", "Wznowiono"))
+        updateIcon()
+    }
+
+    func timeString(_ date: Date) -> String {
+        DateFormatter.localizedString(from: date, dateStyle: .none, timeStyle: .short)
+    }
+
+    func updateIcon() {
+        let paused = pausedUntil != nil
+        statusItem.button?.image = makeStatusIcon(paused: paused)
+        statusItem.button?.toolTip = paused
+            ? L("Autodim — paused", "Autodim — wstrzymany")
+            : L("Autodim — dims after \(formatDuration(Settings.timeout))", "Autodim — wygasza po \(formatDuration(Settings.timeout))")
+    }
+
+    // MARK: Menu
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+
+        let status: String
+        if let until = pausedUntil {
+            status = until == .distantFuture
+                ? L("Paused until resumed", "Wstrzymany do odwołania")
+                : L("Paused until \(timeString(until))", "Wstrzymany do \(timeString(until))")
+        } else if displays.count < 2 {
+            status = L("Single display — nothing to dim", "Jeden ekran — nic nie wygaszam")
+        } else if managedDisplays.isEmpty {
+            status = L("No displays selected for dimming", "Nie wybrano ekranów do wygaszania")
+        } else {
+            status = L("Dims after \(formatDuration(Settings.timeout)) of inactivity",
+                       "Wygasza po \(formatDuration(Settings.timeout)) bezczynności")
+        }
+        menu.addItem(withTitle: status, action: nil, keyEquivalent: "").isEnabled = false
+        menu.addItem(.separator())
+
+        if pausedUntil != nil {
+            menu.addItem(item(L("Resume now", "Wznów teraz"), #selector(resumeClicked)))
+        } else {
+            menu.addItem(item(L("Dim now", "Wygaś teraz"), #selector(dimNowClicked)))
+        }
+
+        let pauseMenu = NSMenu()
+        let pauseChoices: [(String, TimeInterval)] = [
+            (L("15 minutes", "15 minut"), 900), (L("30 minutes", "30 minut"), 1800),
+            (L("1 hour", "1 godzinę"), 3600), (L("2 hours", "2 godziny"), 7200),
+        ]
+        for (title, seconds) in pauseChoices {
+            pauseMenu.addItem(item(title, #selector(pauseClicked), value: seconds))
+        }
+        pauseMenu.addItem(.separator())
+        pauseMenu.addItem(item(L("Until resumed", "Do odwołania"), #selector(pauseClicked), value: 0.0))
+        menu.addItem(submenu(L("Pause for", "Wstrzymaj na"), pauseMenu))
+        menu.addItem(.separator())
+
+        let timeoutMenu = NSMenu()
+        var choices = Settings.timeoutChoices
+        if !choices.contains(Settings.timeout) { choices = (choices + [Settings.timeout]).sorted() }
+        for seconds in choices {
+            timeoutMenu.addItem(item(formatDuration(seconds), #selector(timeoutClicked), value: seconds,
+                                     checked: seconds == Settings.timeout))
+        }
+        menu.addItem(submenu(L("Dim after", "Wygaszaj po"), timeoutMenu))
+
+        let displayMenu = NSMenu()
+        for display in displays {
+            displayMenu.addItem(item("\(display.name) (\(display.methodDescription))", #selector(displayClicked),
+                                     value: display.uuid, checked: isManaged(display)))
+        }
+        menu.addItem(submenu(L("Dimmed displays", "Wygaszane ekrany"), displayMenu))
+
+        menu.addItem(item(L("Wake on new mail (Apple Mail)", "Wybudzaj przy nowej poczcie (Poczta Apple)"),
+                          #selector(wakeOnMailClicked), checked: Settings.wakeOnMail))
+        menu.addItem(item(L("Launch at login", "Uruchamiaj przy logowaniu"),
+                          #selector(launchAtLoginClicked), checked: LoginItem.isEnabled))
+        menu.addItem(.separator())
+        menu.addItem(item(L("Show log", "Pokaż log"), #selector(showLogClicked)))
+        menu.addItem(item(L("Quit Autodim", "Zakończ Autodim"), #selector(quitClicked)))
+    }
+
+    func item(_ title: String, _ action: Selector, value: Any? = nil, checked: Bool = false) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self
+        item.representedObject = value
+        item.state = checked ? .on : .off
+        return item
+    }
+
+    func submenu(_ title: String, _ menu: NSMenu) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.submenu = menu
+        return item
+    }
+
+    @objc func dimNowClicked() {
+        guard displays.count >= 2 else { return }
+        ignoreActivityBefore = Date().addingTimeInterval(1)
+        for display in managedDisplays where !display.isDark {
+            log("\(display.name): " + L("dimming on request", "wygaszam na żądanie"))
+            display.dim()
+        }
+    }
+
+    @objc func pauseClicked(_ sender: NSMenuItem) {
+        let seconds = sender.representedObject as? TimeInterval ?? 0
+        pause(until: seconds > 0 ? Date().addingTimeInterval(seconds) : .distantFuture)
+    }
+
+    @objc func resumeClicked() { resume() }
+
+    @objc func timeoutClicked(_ sender: NSMenuItem) {
+        guard let seconds = sender.representedObject as? TimeInterval else { return }
+        Settings.timeout = seconds
+        log(L("Dim timeout: \(formatDuration(seconds))", "Czas wygaszania: \(formatDuration(seconds))"))
+        updateIcon()
+    }
+
+    @objc func displayClicked(_ sender: NSMenuItem) {
+        guard let uuid = sender.representedObject as? String,
+              let display = displays.first(where: { $0.uuid == uuid }) else { return }
+        var managed = Settings.managedDisplays ?? Set(displays.filter(\.isBuiltin).map(\.uuid))
+        if managed.contains(uuid) {
+            managed.remove(uuid)
+            if display.dimmedByUs { display.wake() }
+        } else {
+            managed.insert(uuid)
+            display.lastActivity = Date()
+        }
+        Settings.managedDisplays = managed
+        log("\(display.name): " + (managed.contains(uuid)
+            ? L("will be dimmed", "będzie wygaszany")
+            : L("will not be dimmed", "nie będzie wygaszany")))
+    }
+
+    @objc func wakeOnMailClicked() {
+        Settings.wakeOnMail.toggle()
+        log(L("Wake on new mail: \(Settings.wakeOnMail ? "on" : "off")",
+              "Wybudzanie przy nowej poczcie: \(Settings.wakeOnMail ? "włączone" : "wyłączone")"))
+        if Settings.wakeOnMail { _ = unreadMailCount() }     // ask for the permission right away if it's missing
+    }
+
+    @objc func launchAtLoginClicked() {
+        LoginItem.isEnabled.toggle()
+        log(L("Launch at login: \(LoginItem.isEnabled ? "on" : "off")",
+              "Uruchamianie przy logowaniu: \(LoginItem.isEnabled ? "włączone" : "wyłączone")"))
+    }
+
+    @objc func showLogClicked() { NSWorkspace.shared.open(logURL) }
+
+    @objc func quitClicked() { NSApp.terminate(nil) }
+}
+
+// MARK: - Launch at login (LaunchAgent)
+
+enum LoginItem {
+    static let label = Bundle.main.bundleIdentifier ?? "com.patrykborysiuk.autodim"
+    static let plistURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("LaunchAgents/\(label).plist")
+
+    static var isEnabled: Bool {
+        get { FileManager.default.fileExists(atPath: plistURL.path) }
+        set {
+            guard newValue else { try? FileManager.default.removeItem(at: plistURL); return }
+            guard let executable = Bundle.main.executablePath else { return }
+            let plist: [String: Any] = [
+                "Label": label,
+                "ProgramArguments": [executable],
+                "RunAtLoad": true,
+                "KeepAlive": ["SuccessfulExit": false],      // restart after a crash, but not after "Quit"
+                "ProcessType": "Interactive",
+                "StandardErrorPath": logURL.path,
+            ]
+            try? FileManager.default.createDirectory(at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            (plist as NSDictionary).write(to: plistURL, atomically: true)
+        }
+    }
+}
+
+// MARK: - main
+
+if let bundleID = Bundle.main.bundleIdentifier,
+   NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).count > 1 {
+    exit(0)      // already running
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()
