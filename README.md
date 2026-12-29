@@ -24,7 +24,7 @@ I work on a big external monitor with a MacBook next to it. Most of the day the 
 | Built-in (and others with software-controllable backlight) | Brightness is faded down by the chosen dim level (100% switches the backlight off). Your previous brightness is restored on wake. |
 | Everything else (external monitors, Sidecar) | A black window covers the screen, with the dim level as its opacity. At 100% on an OLED panel the pixels are off, so this also protects against burn-in. |
 
-Safety nets: nothing is ever dimmed when only one display is active, brightness is restored when the app quits or you log out, brightness you raise by hand on a dimmed display is kept when it wakes, and the display under the cursor is left alone while an app is preventing display sleep (video playback, calls).
+Safety nets: nothing is ever dimmed when only one display is active, brightness is restored when the app quits or you log out, brightness you raise by hand on a dimmed display is kept when activity wakes it (but may be reset after sleep or unlock), and the display under the cursor is left alone while an app is preventing display sleep (video playback, calls).
 
 ## Install
 
