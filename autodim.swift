@@ -1,4 +1,4 @@
-// Autodim — a menu bar app that dims selected displays when nothing happens on them
+// Autodim-Plus — a menu bar app that dims selected displays when nothing happens on them
 // and wakes them when the cursor enters, when you type in a window that sits on them,
 // or (optionally) when a new unread message arrives in Apple Mail.
 //
@@ -18,7 +18,7 @@ func L(_ en: String, _ pl: String) -> String { isPolish ? pl : en }
 // MARK: - Log
 
 let logURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
-    .appendingPathComponent("Logs/autodim.log")
+    .appendingPathComponent("Logs/autodim-plus.log")
 
 func log(_ message: String) {
     let stamp = ISO8601DateFormatter.string(
@@ -352,8 +352,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .joined(separator: "; ")
         log(
             L(
-                "Autodim started (dims after \(formatDuration(Settings.timeout)), mail=\(Settings.wakeOnMail), displays: \(displayList))",
-                "Autodim start (wygaszanie po \(formatDuration(Settings.timeout)), poczta=\(Settings.wakeOnMail), ekrany: \(displayList))"
+                "Autodim-Plus started (dims after \(formatDuration(Settings.timeout)), mail=\(Settings.wakeOnMail), displays: \(displayList))",
+                "Autodim-Plus start (wygaszanie po \(formatDuration(Settings.timeout)), poczta=\(Settings.wakeOnMail), ekrany: \(displayList))"
             ))
 
         let menu = NSMenu()
@@ -567,8 +567,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let hint =
                     code == -1743
                     ? L(
-                        " — permission missing: System Settings → Privacy & Security → Automation → Autodim → Mail",
-                        " — brak zgody: Ustawienia systemowe → Prywatność i ochrona → Automatyzacja → Autodim → Poczta"
+                        " — permission missing: System Settings → Privacy & Security → Automation → Autodim-Plus → Mail",
+                        " — brak zgody: Ustawienia systemowe → Prywatność i ochrona → Automatyzacja → Autodim-Plus → Poczta"
                     )
                     : ""
                 log(
@@ -655,10 +655,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.button?.image = makeStatusIcon(paused: paused)
         statusItem.button?.toolTip =
             paused
-            ? L("Autodim — paused", "Autodim — wstrzymany")
+            ? L("Autodim-Plus — paused", "Autodim-Plus — wstrzymany")
             : L(
-                "Autodim — dims after \(formatDuration(Settings.timeout))",
-                "Autodim — wygasza po \(formatDuration(Settings.timeout))")
+                "Autodim-Plus — dims after \(formatDuration(Settings.timeout))",
+                "Autodim-Plus — wygasza po \(formatDuration(Settings.timeout))")
     }
 
     // MARK: Menu
@@ -749,7 +749,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 #selector(launchAtLoginClicked), checked: LoginItem.isEnabled))
         menu.addItem(.separator())
         menu.addItem(item(L("Show log", "Pokaż log"), #selector(showLogClicked)))
-        menu.addItem(item(L("Quit Autodim", "Zakończ Autodim"), #selector(quitClicked)))
+        menu.addItem(item(L("Quit Autodim-Plus", "Zakończ Autodim-Plus"), #selector(quitClicked)))
     }
 
     func item(_ title: String, _ action: Selector, value: Any? = nil, checked: Bool = false)
@@ -853,7 +853,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 // MARK: - Launch at login (LaunchAgent)
 
 enum LoginItem {
-    static let label = Bundle.main.bundleIdentifier ?? "com.patrykborysiuk.autodim"
+    static let label = Bundle.main.bundleIdentifier ?? "fyi.amo.autodim-plus"
     static let plistURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("LaunchAgents/\(label).plist")
 

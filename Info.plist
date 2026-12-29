@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key>
-    <string>com.patrykborysiuk.autodim</string>
+    <string>fyi.amo.autodim-plus</string>
     <key>CFBundleName</key>
-    <string>Autodim</string>
+    <string>Autodim-Plus</string>
     <key>CFBundleDisplayName</key>
-    <string>Autodim</string>
+    <string>Autodim-Plus</string>
     <key>CFBundleExecutable</key>
-    <string>autodim</string>
+    <string>autodim-plus</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -28,6 +28,6 @@
     <key>LSUIElement</key>
     <true/>
     <key>NSAppleEventsUsageDescription</key>
-    <string>Autodim reads the unread message count so it can wake a dimmed display when new mail arrives.</string>
+    <string>Autodim-Plus reads the unread message count so it can wake a dimmed display when new mail arrives.</string>
 </dict>
 </plist>
