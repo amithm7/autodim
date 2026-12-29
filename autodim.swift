@@ -1,10 +1,11 @@
-// Autodim — a menu bar app that turns off selected displays when nothing happens on them
+// Autodim — a menu bar app that dims selected displays when nothing happens on them
 // and wakes them when the cursor enters, when you type in a window that sits on them,
 // or (optionally) when a new unread message arrives in Apple Mail.
 //
-// A display with a controllable backlight (the built-in one) is dimmed by setting brightness
-// to 0; other displays (e.g. an external OLED) are covered with a black window — on an OLED
-// black pixels are simply off. Nothing is dimmed unless at least two displays are active.
+// A display with a controllable backlight (the built-in one) is dimmed by lowering its
+// brightness; other displays (e.g. an external OLED) are covered with a black window. The dim
+// level sets how far: at 100% (the default) the backlight is off and the window is opaque, which
+// on an OLED turns the pixels off. Nothing is dimmed unless at least two displays are active.
 
 import AppKit
 import IOKit.pwr_mgt
@@ -44,6 +45,15 @@ enum Settings {
             return value > 0 ? value : 180
         }
         set { defaults.set(newValue, forKey: "timeout") }
+    }
+    static var dimLevel: Float {
+        get {
+            let value = defaults.object(forKey: "dimLevel") as? NSNumber
+            return value.map { min(max($0.floatValue, 0), 1) } ?? 1
+        }
+        set {
+            defaults.set(newValue, forKey: "dimLevel")
+        }
     }
     static var wakeOnMail: Bool {
         get { defaults.object(forKey: "wakeOnMail") as? Bool ?? false }
@@ -108,6 +118,12 @@ enum Backlight {
     }
 }
 
+/// Whether the lock screen is showing.
+func screenIsLocked() -> Bool {
+    let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+    return session?["CGSSessionScreenIsLocked"] as? Bool ?? false
+}
+
 // MARK: - Display
 
 final class Display {
@@ -118,6 +134,8 @@ final class Display {
     let usesBacklight: Bool  // false → black overlay window
     var lastActivity = Date()
     var dimmedByUs = false
+    var dimmedBrightness: Float = 0  // backlight level that dim() last set
+    var restoredAt = Date.distantPast  // when wake() last restored the backlight
     var overlay: NSWindow?
 
     init(id: CGDirectDisplayID, uuid: String, name: String) {
@@ -132,40 +150,65 @@ final class Display {
     var screen: NSScreen? { NSScreen.screens.first { $0.displayID == id } }
     var methodDescription: String {
         usesBacklight
-            ? L("turns backlight off", "wyłącza podświetlenie")
+            ? L("dims backlight", "przyciemnia podświetlenie")
             : L("black overlay", "czarna plansza")
     }
 
     var isDark: Bool {
-        usesBacklight ? (Backlight.get(id) ?? 1) < 0.01 : overlay != nil
+        if usesBacklight {
+            return dimmedByUs || (Backlight.get(id) ?? 1) < 0.01
+        }
+        return overlay != nil
     }
 
     func dim() {
         if usesBacklight {
-            Backlight.fade(id, to: 0)
-        } else if overlay == nil, let screen {
-            let window = NSWindow(
-                contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
-            window.isReleasedWhenClosed = false
-            window.backgroundColor = .black
-            window.level = .screenSaver
-            window.collectionBehavior = [
-                .canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle,
-            ]
-            window.alphaValue = 0
-            window.orderFrontRegardless()
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.4
-                window.animator().alphaValue = 1
+            let current = Backlight.get(id) ?? Settings.wakeBrightness(for: uuid)
+            // Remember what to restore, but only on the way from lit to dimmed.
+            if !dimmedByUs { Settings.setWakeBrightness(current, for: uuid) }
+            // Never brighter than the user had it.
+            let target = min(1 - Settings.dimLevel, Settings.wakeBrightness(for: uuid))
+            Backlight.fade(id, to: target)
+            dimmedBrightness = target
+        } else {
+            if overlay == nil, let screen {
+                let window = NSWindow(
+                    contentRect: screen.frame, styleMask: .borderless, backing: .buffered,
+                    defer: false)
+                window.isReleasedWhenClosed = false
+                window.backgroundColor = .black
+                window.level = .screenSaver
+                window.collectionBehavior = [
+                    .canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle,
+                ]
+                window.alphaValue = 0
+                window.orderFrontRegardless()
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.4
+                    window.animator().alphaValue = CGFloat(Settings.dimLevel)
+                }
+                overlay = window
+            } else if let overlay {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.4
+                    overlay.animator().alphaValue = CGFloat(Settings.dimLevel)
+                }
             }
-            overlay = window
         }
         dimmedByUs = true
     }
 
     func wake() {
         if usesBacklight {
-            Backlight.fade(id, to: Settings.wakeBrightness(for: uuid))
+            // Brightness raised by hand while dimmed is kept. On the lock screen macOS may
+            // change it by itself, so there the saved value is always restored.
+            let raised =
+                dimmedByUs && !screenIsLocked()
+                && (Backlight.get(id) ?? 0) > dimmedBrightness + 0.02
+            if !raised {
+                Backlight.fade(id, to: Settings.wakeBrightness(for: uuid))
+                restoredAt = Date()
+            }
         } else {
             overlay?.close()
             overlay = nil
@@ -279,6 +322,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var displays: [Display] = []
     var pausedUntil: Date?
     var ignoreActivityBefore = Date.distantPast  // after "Dim now", don't wake from the click itself
+    var wakeRestoreWorkItem: DispatchWorkItem?
     var signalSources: [DispatchSourceSignal] = []
 
     var managedDisplays: [Display] { displays.filter(isManaged) }
@@ -322,6 +366,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(refreshDisplays),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(systemDidWake),
+            name: NSWorkspace.didWakeNotification,
+            object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(systemDidWake),
+            name: NSWorkspace.screensDidWakeNotification,
+            object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(systemDidWake),
+            name: NSWorkspace.sessionDidBecomeActiveNotification,
+            object: nil)
+        // Unlocking posts none of the above; this notification is undocumented.
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(systemDidWake),
+            name: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil)
         let timer = Timer(
             timeInterval: 0.3, target: self, selector: #selector(tick), userInfo: nil, repeats: true
         )
@@ -385,6 +450,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc func systemDidWake(_ _: Notification) {
+        // Collected before wakeAll. Includes displays that activity has only just woken.
+        let targets = managedDisplays.reduce(into: [CGDirectDisplayID: Float]()) {
+            result, display in
+            if display.usesBacklight
+                && (display.dimmedByUs || Date().timeIntervalSince(display.restoredAt) < 5)
+            {
+                result[display.id] = Settings.wakeBrightness(for: display.uuid)
+            }
+        }
+        wakeAll(reason: L("system wake", "wybudzenie systemu"))
+        // Time spent asleep or locked doesn't count as inactivity.
+        displays.forEach { $0.lastActivity = Date() }
+        // A repeated notification with nothing new to restore leaves pending retries running.
+        guard !targets.isEmpty else { return }
+        wakeRestoreWorkItem?.cancel()
+        scheduleWakeBrightnessRestore(targets, delayIndex: 0)
+    }
+
+    private func scheduleWakeBrightnessRestore(
+        _ targets: [CGDirectDisplayID: Float], delayIndex: Int
+    ) {
+        let delays = [0.5, 1.0, 1.5]  // 0.5, 1.5 and 3 s after waking
+        guard delayIndex < delays.count else { return }
+        let workItem = DispatchWorkItem { [weak self, targets] in
+            guard let self else { return }
+            self.wakeRestoreWorkItem = nil
+            self.restoreBacklightBrightnesses(targets)
+            self.scheduleWakeBrightnessRestore(targets, delayIndex: delayIndex + 1)
+        }
+        wakeRestoreWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + delays[delayIndex], execute: workItem)
+    }
+
+    private func restoreBacklightBrightnesses(_ targets: [CGDirectDisplayID: Float]) {
+        for (displayID, target) in targets {
+            // Dimmed again in the meantime (e.g. "Dim now") — leave it dimmed.
+            if displays.contains(where: { $0.id == displayID && $0.dimmedByUs }) { continue }
+            let current = Backlight.get(displayID) ?? target
+            if abs(current - target) > 0.02 {
+                Backlight.fade(displayID, to: target)
+            }
+        }
+    }
+
     // MARK: Main loop
 
     @objc func tick() {
@@ -413,23 +523,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         for display in managedDisplays {
             let dark = display.isDark
-            if display.usesBacklight {
-                // Manual changes with the brightness keys take precedence.
-                if display.dimmedByUs && !dark {
-                    log(
-                        "\(display.name): "
-                            + L(
-                                "brightness raised manually → treating as a wake-up",
-                                "jasność podniesiona ręcznie → traktuję jako wybudzenie"))
-                    display.dimmedByUs = false
-                    display.lastActivity = now
-                }
-                if !dark, let brightness = Backlight.get(display.id),
-                    abs(brightness - Settings.wakeBrightness(for: display.uuid)) > 0.01
-                {
-                    Settings.setWakeBrightness(brightness, for: display.uuid)
-                }
-            }
 
             let cursorHere = display.bounds.contains(cursor)
             let mouseActive = cursorHere && mouseFresh
@@ -445,7 +538,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     )
                     display.wake()
                 }
-            } else if !dark && now.timeIntervalSince(display.lastActivity) >= Settings.timeout {
+            } else if !dark && !screenIsLocked()
+                && now.timeIntervalSince(display.lastActivity) >= Settings.timeout
+            {
                 // A video or a call on the display the cursor is parked on — leave it on.
                 if cursorHere && displaySleepIsPrevented() { continue }
                 log(
@@ -634,6 +729,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(submenu(L("Dim after", "Wygaszaj po"), timeoutMenu))
 
+        let dimMenu = NSMenu()
+        let dimChoices: [Float] = [1.0, 0.99, 0.95, 0.9, 0.75, 0.5]
+
+        for level in dimChoices {
+            dimMenu.addItem(
+                item(
+                    "\(Int(level * 100))%",
+                    #selector(dimLevelClicked),
+                    value: NSNumber(value: level),
+                    checked: level == Settings.dimLevel
+                ))
+        }
+
+        menu.addItem(submenu(L("Dim level", "Poziom wygaszenia"), dimMenu))
+
         let displayMenu = NSMenu()
         for display in displays {
             displayMenu.addItem(
@@ -670,6 +780,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         item.submenu = menu
         return item
+    }
+
+    @objc func dimLevelClicked(_ sender: NSMenuItem) {
+        guard let level = sender.representedObject as? NSNumber else { return }
+
+        Settings.dimLevel = level.floatValue
+        log(
+            L(
+                "Dim level: \(Int(level.floatValue * 100))%",
+                "Poziom wygaszenia: \(Int(level.floatValue * 100))%"))
+
+        for display in managedDisplays where display.dimmedByUs {
+            display.dim()
+        }
     }
 
     @objc func dimNowClicked() {

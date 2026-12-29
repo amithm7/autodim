@@ -12,6 +12,7 @@ I work on a big external monitor with a MacBook next to it. Most of the day the 
 - **Wakes it instantly** when the cursor enters it, or when you type in a window that sits on it.
 - **Optionally wakes it when new mail arrives** in Apple Mail (if a Mail window is on that display), then dims it again after the timeout.
 - **Pause** for 15 min – 2 h or until resumed, and **Dim now**.
+- **Choose the dim level**, from 100% (default) down to 50%.
 - **Choose which displays are managed.** By default only the built-in display is.
 - Windows stay where they are and the display arrangement doesn't change — nothing is disconnected, so the other screens never flicker.
 - English and Polish interface (follows the system language).
@@ -20,10 +21,10 @@ I work on a big external monitor with a MacBook next to it. Most of the day the 
 
 | Display | Method |
 | --- | --- |
-| Built-in (and others with software-controllable backlight) | Brightness is faded to 0, which switches the backlight off. Your previous brightness is restored on wake. |
-| Everything else (external monitors, Sidecar) | A black window covers the screen. On an OLED panel black pixels are off, so this also protects against burn-in. |
+| Built-in (and others with software-controllable backlight) | Brightness is faded down by the chosen dim level (100% switches the backlight off). Your previous brightness is restored on wake. |
+| Everything else (external monitors, Sidecar) | A black window covers the screen, with the dim level as its opacity. At 100% on an OLED panel the pixels are off, so this also protects against burn-in. |
 
-Safety nets: nothing is ever dimmed when only one display is active, brightness is restored when the app quits or you log out, raising the brightness with the keyboard counts as a wake-up, and the display under the cursor is left alone while an app is preventing display sleep (video playback, calls).
+Safety nets: nothing is ever dimmed when only one display is active, brightness is restored when the app quits or you log out, brightness you raise by hand on a dimmed display is kept when it wakes, and the display under the cursor is left alone while an app is preventing display sleep (video playback, calls).
 
 ## Install
 
