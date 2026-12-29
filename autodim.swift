@@ -450,6 +450,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func systemDidWake(_ _: Notification) {
         // Collected before wakeAll. Includes displays that activity has only just woken.
+        // Retries also override brightness raised by hand: it can't be told apart from macOS
+        // changing it during wake.
         let targets = managedDisplays.filter {
             $0.usesBacklight && ($0.dimmedByUs || Date().timeIntervalSince($0.restoredAt) < 5)
         }
