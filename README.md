@@ -32,8 +32,7 @@ Requires macOS 13 or later and the Xcode Command Line Tools (`xcode-select --ins
 ```bash
 git clone --depth=1 https://github.com/r1otcode/autodim.git
 cd autodim
-./build.sh
-open ~/Applications/Autodim.app
+./build.sh && open ~/Applications/Autodim.app
 cd ../
 rm -rf ./autodim
 ```
