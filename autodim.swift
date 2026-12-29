@@ -71,6 +71,14 @@ enum Settings {
     static func setWakeBrightness(_ value: Float, for uuid: String) {
         defaults.set(value, forKey: "brightness.\(uuid)")
     }
+    /// Backlight level a display was dimmed to; nil = not dimmed. Persisted, so it outlives the
+    /// Display object (lid closed and reopened) and the app (crash).
+    static func dimmedBrightness(for uuid: String) -> Float? {
+        defaults.object(forKey: "dimmed.\(uuid)") as? Float
+    }
+    static func setDimmedBrightness(_ value: Float?, for uuid: String) {
+        defaults.set(value, forKey: "dimmed.\(uuid)")
+    }
 }
 
 func formatDuration(_ seconds: TimeInterval) -> String {
@@ -134,7 +142,6 @@ final class Display {
     let usesBacklight: Bool  // false → black overlay window
     var lastActivity = Date()
     var dimmedByUs = false
-    var dimmedBrightness: Float = 0  // backlight level that dim() last set
     var restoredAt = Date.distantPast  // when wake() last restored the backlight
     var overlay: NSWindow?
 
@@ -144,6 +151,7 @@ final class Display {
         self.name = name
         isBuiltin = CGDisplayIsBuiltin(id) != 0
         usesBacklight = Backlight.isSupported(id)
+        dimmedByUs = usesBacklight && Settings.dimmedBrightness(for: uuid) != nil
     }
 
     var bounds: CGRect { CGDisplayBounds(id) }  // global coordinates, (0,0) at the top-left
@@ -169,7 +177,7 @@ final class Display {
             // Never brighter than the user had it.
             let target = min(1 - Settings.dimLevel, Settings.wakeBrightness(for: uuid))
             Backlight.fade(id, to: target)
-            dimmedBrightness = target
+            Settings.setDimmedBrightness(target, for: uuid)
         } else {
             if overlay == nil, let screen {
                 let window = NSWindow(
@@ -183,12 +191,9 @@ final class Display {
                 ]
                 window.alphaValue = 0
                 window.orderFrontRegardless()
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.4
-                    window.animator().alphaValue = CGFloat(Settings.dimLevel)
-                }
                 overlay = window
-            } else if let overlay {
+            }
+            if let overlay {
                 NSAnimationContext.runAnimationGroup { context in
                     context.duration = 0.4
                     overlay.animator().alphaValue = CGFloat(Settings.dimLevel)
@@ -204,11 +209,12 @@ final class Display {
             // change it by itself, so there the saved value is always restored.
             let raised =
                 dimmedByUs && !screenIsLocked()
-                && (Backlight.get(id) ?? 0) > dimmedBrightness + 0.02
+                && (Backlight.get(id) ?? 0) > (Settings.dimmedBrightness(for: uuid) ?? 0) + 0.02
             if !raised {
                 Backlight.fade(id, to: Settings.wakeBrightness(for: uuid))
                 restoredAt = Date()
             }
+            Settings.setDimmedBrightness(nil, for: uuid)
         } else {
             overlay?.close()
             overlay = nil
@@ -322,7 +328,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var displays: [Display] = []
     var pausedUntil: Date?
     var ignoreActivityBefore = Date.distantPast  // after "Dim now", don't wake from the click itself
-    var wakeRestoreWorkItem: DispatchWorkItem?
+    var wakeRestoreItems: [DispatchWorkItem] = []
     var signalSources: [DispatchSourceSignal] = []
 
     var managedDisplays: [Display] { displays.filter(isManaged) }
@@ -366,21 +372,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(refreshDisplays),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self,
-            selector: #selector(systemDidWake),
-            name: NSWorkspace.didWakeNotification,
-            object: nil)
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self,
-            selector: #selector(systemDidWake),
-            name: NSWorkspace.screensDidWakeNotification,
-            object: nil)
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self,
-            selector: #selector(systemDidWake),
-            name: NSWorkspace.sessionDidBecomeActiveNotification,
-            object: nil)
+        for name in [
+            NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification,
+        ] {
+            NSWorkspace.shared.notificationCenter.addObserver(
+                self, selector: #selector(systemDidWake), name: name, object: nil)
+        }
         // Unlocking posts none of the above; this notification is undocumented.
         DistributedNotificationCenter.default().addObserver(
             self,
@@ -452,45 +450,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func systemDidWake(_ _: Notification) {
         // Collected before wakeAll. Includes displays that activity has only just woken.
-        let targets = managedDisplays.reduce(into: [CGDirectDisplayID: Float]()) {
-            result, display in
-            if display.usesBacklight
-                && (display.dimmedByUs || Date().timeIntervalSince(display.restoredAt) < 5)
-            {
-                result[display.id] = Settings.wakeBrightness(for: display.uuid)
-            }
+        let targets = managedDisplays.filter {
+            $0.usesBacklight && ($0.dimmedByUs || Date().timeIntervalSince($0.restoredAt) < 5)
         }
         wakeAll(reason: L("system wake", "wybudzenie systemu"))
         // Time spent asleep or locked doesn't count as inactivity.
         displays.forEach { $0.lastActivity = Date() }
         // A repeated notification with nothing new to restore leaves pending retries running.
         guard !targets.isEmpty else { return }
-        wakeRestoreWorkItem?.cancel()
-        scheduleWakeBrightnessRestore(targets, delayIndex: 0)
-    }
-
-    private func scheduleWakeBrightnessRestore(
-        _ targets: [CGDirectDisplayID: Float], delayIndex: Int
-    ) {
-        let delays = [0.5, 1.0, 1.5]  // 0.5, 1.5 and 3 s after waking
-        guard delayIndex < delays.count else { return }
-        let workItem = DispatchWorkItem { [weak self, targets] in
-            guard let self else { return }
-            self.wakeRestoreWorkItem = nil
-            self.restoreBacklightBrightnesses(targets)
-            self.scheduleWakeBrightnessRestore(targets, delayIndex: delayIndex + 1)
+        wakeRestoreItems.forEach { $0.cancel() }
+        wakeRestoreItems = [0.5, 1.5, 3.0].map { delay in
+            let item = DispatchWorkItem { [weak self] in self?.restoreBacklight(targets) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+            return item
         }
-        wakeRestoreWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + delays[delayIndex], execute: workItem)
     }
 
-    private func restoreBacklightBrightnesses(_ targets: [CGDirectDisplayID: Float]) {
-        for (displayID, target) in targets {
-            // Dimmed again in the meantime (e.g. "Dim now") — leave it dimmed.
-            if displays.contains(where: { $0.id == displayID && $0.dimmedByUs }) { continue }
-            let current = Backlight.get(displayID) ?? target
-            if abs(current - target) > 0.02 {
-                Backlight.fade(displayID, to: target)
+    private func restoreBacklight(_ targets: [Display]) {
+        for target in targets {
+            // Skip displays that are gone or dimmed again in the meantime (e.g. "Dim now").
+            guard let display = displays.first(where: { $0.uuid == target.uuid }),
+                !display.dimmedByUs
+            else { continue }
+            let brightness = Settings.wakeBrightness(for: display.uuid)
+            if abs((Backlight.get(display.id) ?? brightness) - brightness) > 0.02 {
+                Backlight.fade(display.id, to: brightness)
             }
         }
     }
