@@ -1,4 +1,4 @@
-# Autodim
+# Autodim-Plus
 
 A tiny macOS menu bar app that turns off the displays you are not using and wakes them the moment you need them.
 
@@ -31,7 +31,7 @@ Safety nets: nothing is ever dimmed when only one display is active, brightness 
 Requires macOS 13 or later and the Xcode Command Line Tools (`xcode-select --install`).
 
 ```bash
-git clone --depth=1 https://github.com/r1otcode/autodim.git
+git clone --depth=1 https://github.com/amithm7/autodim-plus.git
 cd autodim
 ./build.sh && open ~/Applications/Autodim.app
 cd ../
