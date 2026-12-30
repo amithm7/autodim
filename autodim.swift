@@ -246,7 +246,7 @@ func lastEventDate(_ types: [CGEventType]) -> Date {
 }
 
 /// On-screen windows of an app, front to back.
-func windowFrames(of pid: pid_t) -> [CGRect] {
+func windows(of pid: pid_t) -> [FrontWindow] {
     guard
         let windows = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
@@ -256,10 +256,22 @@ func windowFrames(of pid: pid_t) -> [CGRect] {
             window[kCGWindowLayer as String] as? Int == 0,
             let boundsDict = window[kCGWindowBounds as String] as? NSDictionary,
             let frame = CGRect(dictionaryRepresentation: boundsDict),
-            frame.width > 50, frame.height > 50
+            frame.width > 50, frame.height > 50,
+            let id = window[kCGWindowNumber as String] as? CGWindowID
         else { return nil }
-        return frame
+        return FrontWindow(id: id, frame: frame)
     }
+}
+
+/// The frontmost window of the active app.
+struct FrontWindow {
+    let id: CGWindowID
+    let frame: CGRect
+}
+
+func frontWindow() -> FrontWindow? {
+    guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
+    return windows(of: pid).first
 }
 
 extension CGRect {
@@ -330,6 +342,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var ignoreActivityBefore = Date.distantPast  // after "Dim now", don't wake from the click itself
     var wakeRestoreItems: [DispatchWorkItem] = []
     var signalSources: [DispatchSourceSignal] = []
+    var previousFront: FrontWindow?
+    var hasFrontBaseline = false  // the window already in front at launch isn't a switch
 
     var managedDisplays: [Display] { displays.filter(isManaged) }
     func isManaged(_ display: Display) -> Bool {
@@ -500,24 +514,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let keyDate = lastEventDate([.keyDown])
         let mouseFresh = now.timeIntervalSince(mouseDate) < 2 && mouseDate > ignoreActivityBefore
         let keyFresh = now.timeIntervalSince(keyDate) < 2 && keyDate > ignoreActivityBefore
-        let frontWindow =
-            keyFresh
-            ? NSWorkspace.shared.frontmostApplication.flatMap {
-                windowFrames(of: $0.processIdentifier).first
-            }
-            : nil
+        // Checked every tick: a switch can happen without any input (an app finishing its launch).
+        let front = frontWindow()
+        let previous = previousFront
+        let compareFront = hasFrontBaseline
+        if !screenIsLocked() {
+            previousFront = front
+            hasFrontBaseline = true
+        }
 
         for display in managedDisplays {
             let dark = display.isDark
 
             let cursorHere = display.bounds.contains(cursor)
             let mouseActive = cursorHere && mouseFresh
-            let typingActive = frontWindow.map { display.bounds.contains($0.center) } ?? false
+            let frontHere = front.map { display.bounds.contains($0.frame.center) } ?? false
+            let typingActive = keyFresh && frontHere
+            // True once, when a window becomes active here or the active window is moved here.
+            let windowArrived =
+                compareFront && frontHere && !screenIsLocked()
+                && (front?.id != previous?.id
+                    || !(previous.map { display.bounds.contains($0.frame.center) } ?? false))
 
-            if mouseActive || typingActive {
+            if mouseActive || typingActive || windowArrived {
                 display.lastActivity = now
                 if dark {
-                    let source = mouseActive ? L("cursor", "kursor") : L("keyboard", "klawiatura")
+                    let source =
+                        mouseActive
+                        ? L("cursor", "kursor")
+                        : typingActive
+                            ? L("keyboard", "klawiatura") : L("active window", "aktywne okno")
                     log(
                         "\(display.name): "
                             + L("activity (\(source)) → waking", "aktywność (\(source)) → wybudzam")
@@ -605,7 +631,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let mailWindows = NSRunningApplication.runningApplications(
             withBundleIdentifier: mailBundleID
         )
-        .flatMap { windowFrames(of: $0.processIdentifier) }
+        .flatMap { windows(of: $0.processIdentifier).map(\.frame) }
         let targets = darkDisplays.filter { display in
             mailWindows.contains { display.bounds.contains($0.center) }
         }
