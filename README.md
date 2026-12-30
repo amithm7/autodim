@@ -9,7 +9,7 @@ I work on a big external monitor with a MacBook next to it. Most of the day the 
 ## What it does
 
 - **Dims a display after a period of inactivity on that display** (1–30 min, default 3). Working on another screen doesn't count.
-- **Wakes it instantly** when the cursor enters it, or when you type in a window that sits on it.
+- **Wakes it instantly** when the cursor enters it, when you type in a window that sits on it, or when a window on it becomes active (an app opens, or you switch to it).
 - **Optionally wakes it when new mail arrives** in Apple Mail (if a Mail window is on that display), then dims it again after the timeout.
 - **Pause** for 15 min – 2 h or until resumed, and **Dim now**.
 - **Choose the dim level**, from 100% (default) down to 50%.
