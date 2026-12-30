@@ -853,7 +853,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 // MARK: - Launch at login (LaunchAgent)
 
 enum LoginItem {
-    static let label = Bundle.main.bundleIdentifier ?? "fyi.amo.autodim-plus"
+    static let label = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName
     static let plistURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("LaunchAgents/\(label).plist")
 
