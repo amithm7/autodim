@@ -17,16 +17,32 @@ func L(_ en: String, _ pl: String) -> String { isPolish ? pl : en }
 
 // MARK: - Log
 
-let logURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
-    .appendingPathComponent("Logs/autodim-plus.log")
+let logDirectory = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+    .appendingPathComponent("Logs")
+let logURL = logDirectory.appendingPathComponent("autodim-plus.log")
+let oldLogURL = logDirectory.appendingPathComponent("autodim-plus.old.log")
+let errorLogURL = logDirectory.appendingPathComponent("autodim-plus.err.log")
+let oldErrorLogURL = logDirectory.appendingPathComponent("autodim-plus.err.old.log")
+
+let maxLogSize = 250_000  // bytes
+
+/// Moves a log over the size limit aside, replacing the previous old one.
+func rotateIfLarge(_ url: URL, to oldURL: URL) {
+    let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int
+    guard (size ?? 0) > maxLogSize else { return }
+    try? FileManager.default.removeItem(at: oldURL)
+    try? FileManager.default.moveItem(at: url, to: oldURL)
+}
 
 func log(_ message: String) {
     let stamp = ISO8601DateFormatter.string(
         from: Date(), timeZone: .current, formatOptions: [.withFullDate, .withFullTime])
     let line = Data("\(stamp) \(message)\n".utf8)
+    rotateIfLarge(logURL, to: oldLogURL)
     if let handle = try? FileHandle(forWritingTo: logURL) {
-        handle.seekToEndOfFile()
-        handle.write(line)
+        // The throwing calls: a failed write (full disk) loses the line instead of crashing.
+        _ = try? handle.seekToEnd()
+        try? handle.write(contentsOf: line)
         try? handle.close()
     } else {
         try? line.write(to: logURL)
@@ -353,10 +369,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: Launch and quit
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if let size = try? logURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 1_000_000
-        {
-            try? FileManager.default.removeItem(at: logURL)
-        }
+        // Redirected here rather than by launchd, so the file can be rotated first. Its size is
+        // only checked at launch. This also overrides the path in older LaunchAgent plists.
+        rotateIfLarge(errorLogURL, to: oldErrorLogURL)
+        _ = freopen(errorLogURL.path, "a", stderr)
         refreshDisplays()
         let displayList =
             displays
@@ -897,7 +913,6 @@ enum LoginItem {
                 "RunAtLoad": true,
                 "KeepAlive": ["SuccessfulExit": false],  // restart after a crash, but not after "Quit"
                 "ProcessType": "Interactive",
-                "StandardErrorPath": logURL.path,
             ]
             try? FileManager.default.createDirectory(
                 at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
