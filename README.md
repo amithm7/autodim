@@ -64,14 +64,14 @@ None for the core functionality.
 - Backlight control uses the private `DisplayServices` framework (the same calls the brightness keys end up in). It may break in a future macOS release; if it becomes unavailable, Autodim-Plus falls back to the black overlay.
 - Developed and tested on an Apple Silicon MacBook Pro with macOS 27 and an external OLED monitor. Other setups should work but haven't been tried.
 - Only Apple Mail is supported for the new-mail wake-up. Reading the Dock badge of arbitrary mail clients is no longer possible without extra permissions.
-- Settings live in `defaults read fyi.amo.autodim-plus`, the log in `~/Library/Logs/autodim-plus.log` (also reachable from the menu). Past 250 KB it is renamed to `autodim-plus.old.log`, replacing the previous one. Error output goes to `autodim-plus.err.log`, rotated the same way at launch.
+- Settings live in `defaults read fyi.amo.autodim-plus`, the log in `~/Library/Logs/autodim-plus/app.log` (also reachable from the menu). Past 250 KB it is renamed to `app.old.log`, replacing the previous one. Error output goes to `error.log` in the same folder, rotated the same way at launch.
 
 ## Uninstall
 
 Quit Autodim-Plus from its menu, then:
 
 ```bash
-rm -rf ~/Applications/Autodim-Plus.app ~/Library/LaunchAgents/fyi.amo.autodim-plus.plist ~/Library/Logs/autodim-plus{,.old,.err,.err.old}.log
+rm -rf ~/Applications/Autodim-Plus.app ~/Library/LaunchAgents/fyi.amo.autodim-plus.plist ~/Library/Logs/autodim-plus
 defaults delete fyi.amo.autodim-plus
 ```
 

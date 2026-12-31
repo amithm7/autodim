@@ -18,13 +18,18 @@ func L(_ en: String, _ pl: String) -> String { isPolish ? pl : en }
 // MARK: - Log
 
 let logDirectory = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
-    .appendingPathComponent("Logs")
-let logURL = logDirectory.appendingPathComponent("autodim-plus.log")
-let oldLogURL = logDirectory.appendingPathComponent("autodim-plus.old.log")
-let errorLogURL = logDirectory.appendingPathComponent("autodim-plus.err.log")
-let oldErrorLogURL = logDirectory.appendingPathComponent("autodim-plus.err.old.log")
+    .appendingPathComponent("Logs/autodim-plus")
+let logURL = logDirectory.appendingPathComponent("app.log")
+let oldLogURL = logDirectory.appendingPathComponent("app.old.log")
+let errorLogURL = logDirectory.appendingPathComponent("error.log")
+let oldErrorLogURL = logDirectory.appendingPathComponent("error.old.log")
 
 let maxLogSize = 250_000  // bytes
+
+/// Neither writing a file nor freopen creates missing folders.
+func createLogDirectory() {
+    try? FileManager.default.createDirectory(at: logDirectory, withIntermediateDirectories: true)
+}
 
 /// Moves a log over the size limit aside, replacing the previous old one.
 func rotateIfLarge(_ url: URL, to oldURL: URL) {
@@ -45,6 +50,7 @@ func log(_ message: String) {
         try? handle.write(contentsOf: line)
         try? handle.close()
     } else {
+        createLogDirectory()  // first run, or deleted since
         try? line.write(to: logURL)
     }
 }
@@ -371,6 +377,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Redirected here rather than by launchd, so the file can be rotated first. Its size is
         // only checked at launch. This also overrides the path in older LaunchAgent plists.
+        createLogDirectory()
         rotateIfLarge(errorLogURL, to: oldErrorLogURL)
         _ = freopen(errorLogURL.path, "a", stderr)
         refreshDisplays()
