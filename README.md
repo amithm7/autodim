@@ -30,7 +30,7 @@ Safety nets: nothing is ever dimmed when only one display is active, brightness 
 
 Requires macOS 13 or later and the Xcode Command Line Tools (`xcode-select --install`).
 
-```bash
+```sh
 git clone --depth=1 https://github.com/amithm7/autodim-plus.git
 cd autodim-plus
 ./build.sh && open ~/Applications/Autodim-Plus.app
@@ -70,8 +70,12 @@ None for the core functionality.
 
 Quit Autodim-Plus from its menu, then:
 
-```bash
-rm -rf ~/Applications/Autodim-Plus.app ~/Library/LaunchAgents/fyi.amo.autodim-plus.plist ~/Library/Logs/autodim-plus
+```sh
+# remove app and its launch-at-login integration
+rm -rf ~/Applications/Autodim-Plus.app ~/Library/LaunchAgents/fyi.amo.autodim-plus.plist
+# remove app logs
+rm -rf ~/Library/Logs/autodim-plus
+# remove app preferences / settings
 defaults delete fyi.amo.autodim-plus
 ```
 
